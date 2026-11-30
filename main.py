@@ -247,10 +247,18 @@ class QuestbookApp(ctk.CTk):
             self.database.set_setting("telegram_notify_changes", "1" if self.notify_var.get() else "0")
 
     def notify_telegram(self, title, detail):
-        if not self.database or self.database.get_setting("telegram_notify_changes", "0") != "1" or not self.telegram_service:
+        if not self.database or self.database.get_setting("telegram_notify_changes", "0") != "1":
             return
         service = self.telegram_service
-        threading.Thread(target=lambda: self._send_notification(service, title, detail), daemon=True).start()
+        if service is None:
+            return
+        # Захватываем сервис текущего профиля сейчас, а не читаем self.telegram_service
+        # позднее из фонового потока после возможного переключения кампании.
+        threading.Thread(
+            target=lambda service=service, title=str(title), detail=str(detail):
+                self._send_notification(service, title, detail),
+            name="QuestbookTelegramNotification", daemon=True
+        ).start()
 
     def _send_notification(self, service, title, detail):
         try:
@@ -337,7 +345,10 @@ class QuestbookApp(ctk.CTk):
             if self.database.get_all_quests():
                 backup_dir = profile_dir / "backups"
                 today = datetime.now().strftime("%Y%m%d")
-                if not list(backup_dir.glob(f"quests_{today}_*.db")) if backup_dir.exists() else True:
+                daily_backup_exists = backup_dir.exists() and any(
+                    backup_dir.glob(f"quests_{today}_*.db")
+                )
+                if not daily_backup_exists:
                     BackupManager(backup_dir).create_backup(db_path, "startup")
 
             try:
@@ -670,6 +681,17 @@ class QuestbookApp(ctk.CTk):
                 border_color=GOLD
             ).pack(side="left", padx=4, pady=9)
 
+            ctk.CTkButton(
+                bottom,
+                text="Сюжет",
+                width=75,
+                command=lambda: self.manage_story(quest["id"]),
+                fg_color="#332B27",
+                hover_color="#51402F",
+                border_width=1,
+                border_color=GOLD
+            ).pack(side="left", padx=4, pady=9)
+
         ctk.CTkButton(
             bottom,
             text="Отмена",
@@ -683,41 +705,180 @@ class QuestbookApp(ctk.CTk):
         title_entry.focus_set()
 
 
-        def save():
-            try:
-                saved_title = title_entry.get().strip()
-                was_new = quest is None
-                self.database.save_quest(
-                    saved_title, description_box.get("1.0", "end").strip(), status_menu.get(),
-                    rewards_entry.get().strip(), notes_box.get("1.0", "end").strip(),
-                    quest_id=quest["id"] if quest else None,
-                    category=None if category_menu.get() == "Не указано" else category_menu.get(),
-                    priority=None if priority_menu.get() == "Обычный" else priority_menu.get(),
-                    npc=npc_entry.get().strip(), location=location_entry.get().strip(),
-                    visible_to_players=visible_var.get(), due_date=due_date_entry.get().strip() or None
-                )
-                dialog.destroy()
-                self.refresh_quests()
-                self.update_existing_snapshot()
-                self.notify_telegram("Новый квест" if was_new else "Квест обновлён", saved_title)
-                self.set_status("Запись сохранена в летописи.")
-            except Exception as error:
-                messagebox.showerror("Не удалось сохранить запись", str(error), parent=dialog)
+    def manage_story(self, quest_id):
+        """Редактор сюжетных связей, вариантов исхода и журнала событий."""
+        quest = self.database.get_quest(quest_id)
+        if not quest:
+            messagebox.showerror("Квест не найден", "Запись больше недоступна.", parent=self)
+            return
 
-        bottom = ctk.CTkFrame(dialog, fg_color="transparent")
-        bottom.pack(fill="x", padx=24, pady=18)
-        ctk.CTkButton(bottom, text="Сохранить запись", command=save,
-                      fg_color="#806B4B", hover_color="#9B8056", text_color="#17130D").pack(side="left")
-        if quest:
-            ctk.CTkButton(bottom, text="Удалить", fg_color=DANGER, hover_color="#A6535B",
-                          command=lambda: self.delete_quest(quest["id"], dialog)).pack(side="left", padx=8)
-        if quest:
-            ctk.CTkButton(bottom, text="Этапы", command=lambda: self.manage_stages(quest["id"]),
-                          fg_color="transparent", border_width=1, border_color=GOLD).pack(side="left", padx=8)
-            ctk.CTkButton(bottom, text="История квеста", command=lambda: self.show_history(quest["id"]),
-                          fg_color="transparent", border_width=1, border_color=GOLD).pack(side="left", padx=8)
-        ctk.CTkButton(bottom, text="Отмена", fg_color="transparent", border_width=1,
-                      command=dialog.destroy).pack(side="right")
+        win = ctk.CTkToplevel(self)
+        win.title(f"Сюжетная мастерская · {quest['title']}")
+        win.geometry("850x760")
+        win.minsize(720, 600)
+        win.configure(fg_color=BG)
+        win.transient(self)
+
+        ctk.CTkLabel(
+            win, text="✦  СЮЖЕТНАЯ МАСТЕРСКАЯ  ✦",
+            text_color=GOLD, font=ctk.CTkFont(size=20, weight="bold")
+        ).pack(pady=(16, 3))
+        ctk.CTkLabel(
+            win, text=quest["title"], text_color=TEXT,
+            font=ctk.CTkFont(size=15, weight="bold")
+        ).pack(pady=(0, 12))
+
+        tabs = ctk.CTkTabview(
+            win, fg_color=PANEL, segmented_button_fg_color="#302A28",
+            segmented_button_selected_color="#806B4B",
+            segmented_button_selected_hover_color="#9B8056",
+            segmented_button_unselected_color="#242A38",
+            text_color=TEXT
+        )
+        tabs.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        links_tab = tabs.add("Связи")
+        outcomes_tab = tabs.add("Исходы")
+        journal_tab = tabs.add("Хронология")
+
+        def section_label(parent, text):
+            ctk.CTkLabel(parent, text=text, text_color=GOLD,
+                         font=ctk.CTkFont(size=14, weight="bold")).pack(anchor="w", padx=12, pady=(12, 6))
+
+        # Сюжетные связи между отдельными квестами.
+        section_label(links_tab, "Связать с другим приключением")
+        available = [q for q in self.database.get_all_quests() if q["id"] != int(quest_id)]
+        quest_options = {f"#{q['id']} · {q['title']}": q["id"] for q in available}
+        link_form = ctk.CTkFrame(links_tab, fg_color=PANEL_ALT, corner_radius=8)
+        link_form.pack(fill="x", padx=10, pady=4)
+        if quest_options:
+            target_menu = ctk.CTkOptionMenu(link_form, values=list(quest_options), width=250,
+                                            fg_color="#66543B", button_color="#806B4B")
+            target_menu.pack(side="left", padx=8, pady=10)
+            relation_menu = ctk.CTkOptionMenu(
+                link_form, values=["Открывает", "Требует выполнения", "Продолжение", "Ответвление", "Связанный квест"],
+                width=190, fg_color="#66543B", button_color="#806B4B"
+            )
+            relation_menu.pack(side="left", padx=8, pady=10)
+            def add_link():
+                try:
+                    target_id = quest_options[target_menu.get()]
+                    self.database.add_quest_link(quest_id, target_id, relation_menu.get())
+                    refresh_links()
+                    self.set_status("Сюжетная связь добавлена.")
+                except Exception as error:
+                    messagebox.showerror("Не удалось создать связь", str(error), parent=win)
+            ctk.CTkButton(link_form, text="Добавить связь", command=add_link,
+                          fg_color="#806B4B", hover_color="#9B8056", text_color="#17130D").pack(side="left", padx=8, pady=10)
+        else:
+            ctk.CTkLabel(link_form, text="Создайте ещё один квест, чтобы связать приключения.", text_color=MUTED).pack(padx=12, pady=12)
+
+        links_list = ctk.CTkScrollableFrame(links_tab, fg_color="transparent")
+        links_list.pack(fill="both", expand=True, padx=8, pady=4)
+        def refresh_links():
+            for child in links_list.winfo_children():
+                child.destroy()
+            outgoing = self.database.get_quest_links(quest_id)
+            incoming = self.database.get_links_to_quest(quest_id)
+            if not outgoing and not incoming:
+                ctk.CTkLabel(links_list, text="Пока нет сюжетных связей.", text_color=MUTED).pack(pady=18)
+            for link in outgoing:
+                row = ctk.CTkFrame(links_list, fg_color=PANEL_ALT)
+                row.pack(fill="x", pady=3)
+                ctk.CTkLabel(row, text=f"{link['relation_type']} → #{link['linked_quest_id']} {link['linked_title']}",
+                             text_color=TEXT, anchor="w").pack(side="left", fill="x", expand=True, padx=10, pady=9)
+                ctk.CTkButton(row, text="Удалить", width=70, fg_color=DANGER,
+                              command=lambda lid=link['id']: (self.database.delete_quest_link(lid), refresh_links())).pack(side="right", padx=6, pady=5)
+            for link in incoming:
+                ctk.CTkLabel(links_list, text=f"← {link['source_title']} · {link['relation_type']}",
+                             text_color=MUTED, anchor="w").pack(fill="x", padx=10, pady=4)
+        refresh_links()
+
+        # Альтернативные исходы с последствиями для мира.
+        section_label(outcomes_tab, "Варианты развития событий")
+        outcome_form = ctk.CTkFrame(outcomes_tab, fg_color=PANEL_ALT)
+        outcome_form.pack(fill="x", padx=10, pady=4)
+        outcome_type = ctk.CTkOptionMenu(outcome_form, values=["Успех", "Провал", "Отказ", "Альтернатива", "Скрытый исход"],
+                                         fg_color="#66543B", button_color="#806B4B", width=170)
+        outcome_type.pack(fill="x", padx=8, pady=(8, 4))
+        outcome_title = ctk.CTkEntry(outcome_form, placeholder_text="Название исхода", fg_color=BG)
+        outcome_title.pack(fill="x", padx=8, pady=4)
+        outcome_description = ctk.CTkTextbox(outcome_form, height=65, fg_color=BG)
+        outcome_description.pack(fill="x", padx=8, pady=4)
+        outcome_consequences = ctk.CTkEntry(outcome_form, placeholder_text="Последствия для мира и NPC", fg_color=BG)
+        outcome_consequences.pack(fill="x", padx=8, pady=4)
+        outcomes_list = ctk.CTkScrollableFrame(outcomes_tab, fg_color="transparent")
+        outcomes_list.pack(fill="both", expand=True, padx=8, pady=4)
+        def refresh_outcomes():
+            for child in outcomes_list.winfo_children(): child.destroy()
+            outcomes = self.database.get_quest_outcomes(quest_id)
+            if not outcomes:
+                ctk.CTkLabel(outcomes_list, text="Исходы ещё не описаны.", text_color=MUTED).pack(pady=15)
+            for item in outcomes:
+                card = ctk.CTkFrame(outcomes_list, fg_color=PANEL_ALT)
+                card.pack(fill="x", pady=4)
+                ctk.CTkLabel(card, text=f"{item['outcome_type']} · {item['title']}", text_color=GOLD,
+                             font=ctk.CTkFont(weight="bold"), anchor="w").pack(fill="x", padx=10, pady=(8, 2))
+                body = item['description'] or ''
+                if item['consequences']:
+                    body += ("\nПоследствия: " if body else "Последствия: ") + item['consequences']
+                ctk.CTkLabel(card, text=body or "Без дополнительных подробностей.", text_color=TEXT,
+                             justify="left", wraplength=680, anchor="w").pack(fill="x", padx=10, pady=4)
+                ctk.CTkButton(card, text="Удалить исход", width=100, fg_color=DANGER,
+                              command=lambda oid=item['id']: (self.database.delete_quest_outcome(oid), refresh_outcomes())).pack(anchor="e", padx=8, pady=(2, 8))
+        def add_outcome():
+            try:
+                self.database.add_quest_outcome(quest_id, outcome_type.get(), outcome_title.get(),
+                                                outcome_description.get("1.0", "end").strip(), outcome_consequences.get().strip())
+                outcome_title.delete(0, "end")
+                outcome_description.delete("1.0", "end")
+                outcome_consequences.delete(0, "end")
+                refresh_outcomes()
+            except Exception as error:
+                messagebox.showerror("Не удалось сохранить исход", str(error), parent=win)
+        ctk.CTkButton(outcome_form, text="Сохранить вариант исхода", command=add_outcome,
+                      fg_color="#806B4B", hover_color="#9B8056", text_color="#17130D").pack(anchor="e", padx=8, pady=8)
+        refresh_outcomes()
+
+        # Хронология событий — отдельные записи, скрытые от игроков по умолчанию.
+        section_label(journal_tab, "Записи по ходу приключения")
+        journal_form = ctk.CTkFrame(journal_tab, fg_color=PANEL_ALT)
+        journal_form.pack(fill="x", padx=10, pady=4)
+        journal_type = ctk.CTkOptionMenu(journal_form, values=["Событие", "Решение игроков", "Последствие", "Подсказка", "Заметка мастера"],
+                                         fg_color="#66543B", button_color="#806B4B", width=190)
+        journal_type.pack(fill="x", padx=8, pady=(8, 4))
+        journal_text = ctk.CTkTextbox(journal_form, height=90, fg_color=BG)
+        journal_text.pack(fill="x", padx=8, pady=4)
+        journal_visible = BooleanVar(value=False)
+        ctk.CTkCheckBox(journal_form, text="Отметить как публичную запись (публикация в Telegram — следующий этап)", variable=journal_visible,
+                        text_color=TEXT, fg_color="#806B4B").pack(anchor="w", padx=8, pady=4)
+        journal_list = ctk.CTkScrollableFrame(journal_tab, fg_color="transparent")
+        journal_list.pack(fill="both", expand=True, padx=8, pady=4)
+        def refresh_journal():
+            for child in journal_list.winfo_children(): child.destroy()
+            entries = self.database.get_quest_journal(quest_id)
+            if not entries:
+                ctk.CTkLabel(journal_list, text="Хронология пока пуста.", text_color=MUTED).pack(pady=15)
+            for item in entries:
+                card = ctk.CTkFrame(journal_list, fg_color=PANEL_ALT)
+                card.pack(fill="x", pady=3)
+                visibility = "Публично" if item['visible_to_players'] else "Только мастер"
+                ctk.CTkLabel(card, text=f"{item['event_date']} · {item['event_type']} · {visibility}",
+                             text_color=GOLD, anchor="w").pack(fill="x", padx=10, pady=(7, 2))
+                ctk.CTkLabel(card, text=item['description'], text_color=TEXT, justify="left",
+                             wraplength=680, anchor="w").pack(fill="x", padx=10, pady=3)
+                ctk.CTkButton(card, text="Удалить", width=75, fg_color=DANGER,
+                              command=lambda eid=item['id']: (self.database.delete_quest_journal_entry(eid), refresh_journal())).pack(anchor="e", padx=8, pady=(2, 7))
+        def add_journal_entry():
+            try:
+                self.database.add_quest_journal_entry(quest_id, journal_text.get("1.0", "end").strip(),
+                                                      journal_type.get(), visible_to_players=journal_visible.get())
+                journal_text.delete("1.0", "end")
+                refresh_journal()
+            except Exception as error:
+                messagebox.showerror("Не удалось добавить запись", str(error), parent=win)
+        ctk.CTkButton(journal_form, text="Добавить в хронологию", command=add_journal_entry,
+                      fg_color="#806B4B", hover_color="#9B8056", text_color="#17130D").pack(anchor="e", padx=8, pady=8)
+        refresh_journal()
 
     def delete_quest(self, quest_id, dialog):
         if not messagebox.askyesno("Удаление записи", "Переместить квест в корзину? Его можно будет восстановить.", parent=dialog):
@@ -867,29 +1028,19 @@ class QuestbookApp(ctk.CTk):
         return self.telegram_service
 
     def send_single_quest(self, quest):
-        # Фиксируем сервис текущей кампании до запуска фонового потока.
-        # Переключение кампании не должно перенаправить отправку в другой чат.
-        try:
-            service = self.telegram_for_current()
-        except RuntimeError as error:
-            self.telegram_error(str(error))
-            return
-        quest_snapshot = dict(quest)
+        # Сервис фиксируется до запуска потока: смена кампании не перенаправит задачу.
+        service = self.telegram_for_current()
         self.run_telegram_task(
-            lambda: service.send_quest(quest_snapshot),
+            lambda service=service, quest=dict(quest): service.send_quest(quest),
             "Квест отправлен в Telegram."
         )
 
     def send_snapshot(self):
         if not self.database:
             return
-        try:
-            service = self.telegram_for_current()
-        except RuntimeError as error:
-            self.telegram_error(str(error))
-            return
+        service = self.telegram_for_current()
         self.run_telegram_task(
-            service.send_snapshot,
+            lambda service=service: service.send_snapshot(),
             "Закреплённая летопись создана или обновлена."
         )
 
@@ -897,7 +1048,10 @@ class QuestbookApp(ctk.CTk):
         if not self.database or not self.telegram_service or not self.database.get_setting("snapshot_msg_id"):
             return
         service = self.telegram_service
-        threading.Thread(target=lambda: self._background_snapshot_update(service), daemon=True).start()
+        threading.Thread(
+            target=lambda service=service: self._background_snapshot_update(service),
+            name="QuestbookSnapshotUpdate", daemon=True
+        ).start()
 
     def _background_snapshot_update(self, service):
         try:
@@ -914,7 +1068,7 @@ class QuestbookApp(ctk.CTk):
                 self._safe_after(lambda: self.set_status(success_text))
             except Exception as error:
                 self._safe_after(lambda error_text=str(error): self.telegram_error(error_text))
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, name="QuestbookTelegramTask", daemon=True).start()
 
     def telegram_error(self, error_text):
         self.set_status("Ошибка Telegram.")
@@ -949,7 +1103,11 @@ class QuestbookApp(ctk.CTk):
                     try:
                         manager.restore_backup(path, self.database.database_path)
                         self.database = QuestDatabase(self.database.database_path)
+                        # TelegramService использует объект БД кампании; обновляем ссылку после restore.
+                        if self.telegram_service:
+                            self.telegram_service.database = self.database
                         self.refresh_quests()
+                        self.update_existing_snapshot()
                         messagebox.showinfo("Восстановление завершено", "База восстановлена и проверена.", parent=win)
                     except Exception as error:
                         messagebox.showerror("Ошибка восстановления", str(error), parent=win)

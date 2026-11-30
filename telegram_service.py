@@ -141,10 +141,12 @@ class TelegramService:
             lines.extend(["<i>Пока летопись пуста. Первое приключение ещё впереди…</i>", ""])
         lines.extend([self.DIVIDER, f"<b>Всего открытых записей: {total}</b>", "<i>Используйте /quests, чтобы открыть интерактивный указатель.</i>"])
         result = "\n".join(lines)
-        if len(result) > self.MAX_MESSAGE_LENGTH:
+        # Telegram измеряет длину HTML-текста в UTF-16 code units, а не Python code points.
+        telegram_length = len(result.encode("utf-16-le")) // 2
+        if telegram_length > self.MAX_MESSAGE_LENGTH:
             raise ValueError(
-                "Летопись превышает лимит Telegram. Сократи описания квестов или число записей. "
-                f"Сейчас: {len(result)} символов, допустимо примерно {self.MAX_MESSAGE_LENGTH}."
+                "Летопись превышает безопасный лимит Telegram. Сократи описания квестов или число записей. "
+                f"Сейчас: {telegram_length} единиц UTF-16, допустимо примерно {self.MAX_MESSAGE_LENGTH}."
             )
         return result
 
@@ -160,21 +162,20 @@ class TelegramService:
 
     @classmethod
     def _is_message_not_modified(cls, error):
-        description = cls._telegram_error_description(error)
-        return "message is not modified" in description
+        return "message is not modified" in cls._telegram_error_description(error)
 
     @classmethod
     def _is_snapshot_missing(cls, error):
-        """Только однозначные ответы API о том, что старого сообщения нет."""
+        """True только для однозначных ответов Telegram, что старого сообщения нет."""
         description = cls._telegram_error_description(error)
-        missing_markers = (
+        return any(marker in description for marker in (
             "message to edit not found",
             "message to be edited not found",
             "message_id_invalid",
-        )
-        return any(marker in description for marker in missing_markers)
+        ))
 
     def send_snapshot(self, quests=None):
+        """Обновляет закреплённую летопись, не создавая копии при временных ошибках."""
         with self._snapshot_lock:
             quests = self._get_quests() if quests is None else [q for q in quests if self._visible(q)]
             text = self._format_snapshot(quests)
@@ -182,7 +183,13 @@ class TelegramService:
             message = None
 
             if saved_id:
-                message_id = int(saved_id)
+                try:
+                    message_id = int(saved_id)
+                except (TypeError, ValueError) as error:
+                    raise RuntimeError(
+                        "В настройках кампании сохранён некорректный ID закреплённой летописи. "
+                        "Исправьте snapshot_msg_id или удалите его после проверки чата."
+                    ) from error
                 try:
                     message = self.bot.edit_message_text(
                         chat_id=self.chat_id, message_id=message_id,
@@ -190,21 +197,21 @@ class TelegramService:
                     )
                 except Exception as error:
                     if self._is_message_not_modified(error):
-                        # Содержимое уже актуально. Не отправляем второй экземпляр.
+                        # Текст уже совпадает. Закрепление повторяем, но новое сообщение не создаём.
                         self.bot.pin_chat_message(
                             self.chat_id, message_id, disable_notification=True
                         )
                         self._status("Летопись уже актуальна и закреплена.")
                         return None
                     if not self._is_snapshot_missing(error):
-                        # Сетевые ошибки, ограничения и ошибки прав не должны
-                        # приводить к созданию нового сообщения и потере связи со старым.
+                        # Сеть, права, flood limit и неизвестные ошибки не означают,
+                        # что сообщение удалено. Сохраняем старый ID и ждём повтора.
                         raise RuntimeError(
-                            "Не удалось обновить существующую летопись. "
-                            "Старое сообщение сохранено; повторите попытку после проверки Telegram. "
+                            "Не удалось обновить существующую летопись. Новое сообщение не создано, "
+                            "чтобы не плодить дубликаты. Проверьте Telegram и повторите попытку. "
                             f"Причина: {error}"
                         ) from error
-                    # Создаём замену только при явном ответе API, что старое сообщение отсутствует.
+                    # Только явный ответ 'message not found' разрешает создать замену.
                     message = None
 
             if message is None:
@@ -214,7 +221,7 @@ class TelegramService:
 
             try:
                 self.bot.pin_chat_message(self.chat_id, message.message_id, disable_notification=True)
-            except Exception as error:
+            except Exception:
                 self._status("Летопись отправлена, но не закреплена: проверьте права бота администратора.")
                 return message
             self._status("Летопись кампании обновлена и закреплена.")

@@ -45,6 +45,29 @@ class AdvancedFeatureTests(unittest.TestCase):
         self.assertEqual(len(restored.get_all_quests()), 1)
         self.assertEqual(restored.integrity_check(), 'ok')
 
+    def test_story_links_outcomes_and_journal(self):
+        second_id = self.db.save_quest('Продолжение приключения')
+        link_id = self.db.add_quest_link(self.quest_id, second_id, 'Открывает', 'После находки открывается новый сюжет.')
+        self.assertEqual(self.db.get_quest_links(self.quest_id)[0]['linked_title'], 'Продолжение приключения')
+        self.assertEqual(self.db.get_links_to_quest(second_id)[0]['source_title'], 'Проверочный квест')
+        self.assertTrue(self.db.delete_quest_link(link_id))
+        with self.assertRaises(ValueError):
+            self.db.add_quest_link(self.quest_id, self.quest_id)
+
+        outcome_id = self.db.add_quest_outcome(self.quest_id, 'Провал', 'Механизм пробуждается',
+                                               'Шахта рушится.', 'Поселение остаётся без руды.')
+        self.assertEqual(self.db.get_quest_outcomes(self.quest_id)[0]['outcome_type'], 'Провал')
+        self.assertTrue(self.db.delete_quest_outcome(outcome_id))
+
+        entry_id = self.db.add_quest_journal_entry(self.quest_id, 'Игроки решили сохранить шахту.',
+                                                   'Решение игроков', visible_to_players=True)
+        self.assertEqual(len(self.db.get_quest_journal(self.quest_id)), 1)
+        self.assertEqual(len(self.db.get_quest_journal(self.quest_id, include_hidden=False)), 1)
+        self.db.add_quest_journal_entry(self.quest_id, 'Секрет мастера', 'Заметка мастера')
+        self.assertEqual(len(self.db.get_quest_journal(self.quest_id, include_hidden=False)), 1)
+        self.assertTrue(self.db.delete_quest_journal_entry(entry_id))
+        self.assertEqual(self.db.integrity_check(), 'ok')
+
     def test_visibility_and_old_status_values_are_preserved(self):
         self.db.save_quest('Старый статус', status='Выполнено')
         self.db.save_quest('Скрытый', visible_to_players=0)

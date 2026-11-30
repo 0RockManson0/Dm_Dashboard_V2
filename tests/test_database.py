@@ -48,7 +48,11 @@ class DatabaseCompatibilityTests(unittest.TestCase):
             db = QuestDatabase(root / "quests.db")
             db.save_quest("Тест")
             backup = BackupManager(root / "backups").create_backup(db.database_path)
-            check = sqlite3.connect(backup).execute("PRAGMA integrity_check").fetchone()[0]
+            connection = sqlite3.connect(backup)
+            try:
+                check = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                connection.close()
             self.assertEqual(check, "ok")
 
 
