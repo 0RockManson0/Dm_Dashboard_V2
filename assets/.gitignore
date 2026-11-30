@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+data/profiles/*/config.json
+data/profiles/*/*.db
+data/profiles/*/*.sqlite
+data/profiles/*/*.sqlite3
+data/profiles/*/backups/
+*.log
