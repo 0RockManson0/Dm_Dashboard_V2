@@ -867,12 +867,31 @@ class QuestbookApp(ctk.CTk):
         return self.telegram_service
 
     def send_single_quest(self, quest):
-        self.run_telegram_task(lambda: self.telegram_for_current().send_quest(quest), "Квест отправлен в Telegram.")
+        # Фиксируем сервис текущей кампании до запуска фонового потока.
+        # Переключение кампании не должно перенаправить отправку в другой чат.
+        try:
+            service = self.telegram_for_current()
+        except RuntimeError as error:
+            self.telegram_error(str(error))
+            return
+        quest_snapshot = dict(quest)
+        self.run_telegram_task(
+            lambda: service.send_quest(quest_snapshot),
+            "Квест отправлен в Telegram."
+        )
 
     def send_snapshot(self):
         if not self.database:
             return
-        self.run_telegram_task(lambda: self.telegram_for_current().send_snapshot(), "Закреплённая летопись создана или обновлена.")
+        try:
+            service = self.telegram_for_current()
+        except RuntimeError as error:
+            self.telegram_error(str(error))
+            return
+        self.run_telegram_task(
+            service.send_snapshot,
+            "Закреплённая летопись создана или обновлена."
+        )
 
     def update_existing_snapshot(self):
         if not self.database or not self.telegram_service or not self.database.get_setting("snapshot_msg_id"):
